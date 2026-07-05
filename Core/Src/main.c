@@ -78,7 +78,7 @@ volatile uint32_t phaseAcc2 = 0;
 volatile uint32_t phaseStep2 = 0;
 volatile uint32_t phaseStep = 0;
 volatile int32_t vibrato = 0;
-volatile int16_t bigassBuffer[512] = {0};
+int16_t bigassBuffer[512] = {0};
 const int16_t aaaaSample[326] = {
     510,    510,    690,    690,    888,    888,    1212,   1212,   1541,
     1541,   1849,   1849,   2017,   2017,   2086,   2086,   1918,   1918,
@@ -129,12 +129,16 @@ uint32_t phaseTable[8][6] = {
 };
 volatile uint32_t counter;
 
-volatile float attack;
+volatile float attack = 0.0f;
+volatile float decayVal = 1.0f;
+volatile int16_t decayTim = 0;
 
 volatile uint8_t countFlag;
 volatile uint8_t tapFlag;
 uint16_t encoderCount = 0;
 volatile uint8_t enterFlag = 0;
+float adsrEnvelope = 0.0f;
+uint8_t adsrSM = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -156,18 +160,29 @@ void countUp(void) { counter++; }
 void fillFirstHalf() {
   int32_t smallassBufferIN[128] = {0};
   int32_t smallassBufferOUT[128] = {0};
+  int32_t phaseAcc2Buf[128];
+  int32_t vibratoBuf[128];
+
+  for (int i = 0; i < 128; i++) {
+    phaseAcc2Buf[i] = phaseAcc2;
+    phaseAcc2 += phaseStep2;
+  }
+
+  HAL_CORDIC_Calculate(&hcordic, phaseAcc2Buf, vibratoBuf, 128, HAL_MAX_DELAY);
+
+  // Pass 2: pure arithmetic, build tone phase using precomputed vibrato
   for (int i = 0; i < 128; i++) {
     smallassBufferIN[i] = phaseAcc;
-    HAL_CORDIC_Calculate(&hcordic, &phaseAcc2, &vibrato, 1, HAL_MAX_DELAY);
-    phaseAcc2 += phaseStep2;
-    phaseAcc += phaseStep + (int32_t)((int64_t)vibrato * phaseStep >> 31) / 100;
+    phaseAcc +=
+        phaseStep + (int32_t)((int64_t)vibratoBuf[i] * phaseStep >> 31) / 100;
   }
+
   HAL_CORDIC_Calculate(&hcordic, smallassBufferIN, smallassBufferOUT, 128,
                        HAL_MAX_DELAY);
 
   for (int i = 0; i < 128; i++) {
-    bigassBuffer[2 * i] = (smallassBufferOUT[i] >> 16) * attack;
-    bigassBuffer[(2 * i) + 1] = (smallassBufferOUT[i] >> 16) * attack;
+    bigassBuffer[2 * i] = (smallassBufferOUT[i] >> 16) * adsrEnvelope;
+    bigassBuffer[(2 * i) + 1] = (smallassBufferOUT[i] >> 16) * adsrEnvelope;
   }
 
   /* Kasane teto just in case you need her
@@ -187,22 +202,29 @@ void fillFirstHalf() {
 void fillSecondHalf() {
   int32_t smallassBufferIN[128] = {0};
   int32_t smallassBufferOUT[128] = {0};
+  int32_t phaseAcc2Buf[128];
+  int32_t vibratoBuf[128];
+
+  for (int i = 0; i < 128; i++) {
+    phaseAcc2Buf[i] = phaseAcc2;
+    phaseAcc2 += phaseStep2;
+  }
+
+  HAL_CORDIC_Calculate(&hcordic, phaseAcc2Buf, vibratoBuf, 128, HAL_MAX_DELAY);
+
   for (int i = 0; i < 128; i++) {
     smallassBufferIN[i] = phaseAcc;
-    phaseAcc += phaseStep;
+    phaseAcc +=
+        phaseStep + (int32_t)((int64_t)vibratoBuf[i] * phaseStep >> 31) / 100;
   }
+
   HAL_CORDIC_Calculate(&hcordic, smallassBufferIN, smallassBufferOUT, 128,
                        HAL_MAX_DELAY);
-  HAL_CORDIC_Calculate(&hcordic, &phaseAcc2, &vibrato, 1, HAL_MAX_DELAY);
-  phaseAcc2 += phaseStep2;
-  phaseAcc += phaseStep + (int32_t)((int64_t)vibrato * phaseStep >> 31) / 100;
 
   for (int i = 0; i < 128; i++) {
-
-    bigassBuffer[(2 * i) + 256] = (smallassBufferOUT[i] >> 16) * attack;
-    bigassBuffer[(2 * i) + 257] = (smallassBufferOUT[i] >> 16) * attack;
+    bigassBuffer[(2 * i) + 256] = (smallassBufferOUT[i] >> 16) * adsrEnvelope;
+    bigassBuffer[(2 * i) + 257] = (smallassBufferOUT[i] >> 16) * adsrEnvelope;
   }
-
   /* kasane teto, just in case
   for (int i = 0; i < 128; i++) {
     uint8_t i2 = ((uint64_t)phaseAcc * 163) >> 32;
@@ -276,18 +298,16 @@ int main(void) {
   HAL_TIM_Base_Start_IT(&htim7);
   HAL_TIM_Base_Start_IT(&htim2);
   HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL);
-  HAL_StatusTypeDef i2sStatus;
-  i2sStatus = HAL_I2S_Transmit_DMA(&hi2s2, bigassBuffer, 512);
+  HAL_I2S_Transmit_DMA(&hi2s2, bigassBuffer, 512);
   SH1106_Init();
   char textBuffer[50] = {0};
   sprintf(textBuffer, "Hi lol");
   SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
   SH1106_UpdateScreen();
 
-  uint32_t textCounter = 0;
+  uint32_t textCounter = 1;
   uint8_t vibratoPrev = 0;
   uint8_t vibratoCurr = 0;
-  uint8_t vibratoState = 0;
   uint8_t vibratoCounter = 0;
   uint16_t attackCoeff = 1;
 
@@ -296,17 +316,27 @@ int main(void) {
   int16_t prev = 0;
   int16_t curr = 0;
   uint32_t lastVibratoChangeTime = 0;
+  HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL);
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1) {
 
+    /* LED blink and init sequence clock */
+
     if (flagSet == 1) {
       flagSet = 0;
       HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_6);
-      textCounter += 1;
+      if (textCounter != 0) {
+        textCounter += 1;
+      } else {
+        textCounter = 0;
+      }
     }
+
+    /* init sequence */
+
     if (textCounter == 5) {
       sprintf(textBuffer, "hope ya fine");
       SH1106_GotoXY(16, 19);
@@ -326,49 +356,49 @@ int main(void) {
       SH1106_Clear();
       SH1106_GotoXY(0, 0);
       SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
-      sprintf(textBuffer, "for vibrato ctrl");
+      sprintf(textBuffer, "to cycle controls");
       SH1106_GotoXY(0, 11);
       SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
       SH1106_UpdateScreen();
+      textCounter = 0;
     }
 
-    vibratoCurr = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_14);
+    /* config button */
 
+    vibratoCurr = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_14);
     if (vibratoCurr == 0 && vibratoPrev == 1) {
       if ((HAL_GetTick() - lastVibratoChangeTime) > 50) {
-        vibratoState = !vibratoState;
-        vibratoCounter += 1;
+        vibratoCounter = (vibratoCounter + 1) % 5;
         lastVibratoChangeTime = HAL_GetTick();
       }
     }
 
-    vibratoPrev = vibratoCurr;
-    if (vibratoState == 1 && vibratoCounter % 2 == 1 &&
-        vibratoCounter % 3 != 1) {
+    /* first tap: setting Vibrato */
 
+    vibratoPrev = vibratoCurr;
+    if (vibratoCounter == 1) {
       sprintf(textBuffer, "VIBRATO: ");
       SH1106_Clear();
       SH1106_GotoXY(0, 0);
       SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
-
       prev = curr;
       curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
       int16_t delta = curr - prev;
       vibratoInputI += delta;
       sprintf(textBuffer, "%d", vibratoInputI);
       SH1106_GotoXY(0, 19);
-      SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
       SH1106_UpdateScreen();
       phaseStep2 = vibratoInputI * 89478;
       if (enterFlag == 1) {
         enterFlag = 0;
         vibratoCounter = 0;
-        vibratoState = 0;
       }
     }
 
-    if (vibratoState == 1 && vibratoCounter % 3 == 1) {
-      HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL);
+    /* second tap: setting Attack */
+
+    if (vibratoCounter == 2) {
       sprintf(textBuffer, "ATTACK: ");
       SH1106_Clear();
       SH1106_GotoXY(0, 0);
@@ -378,26 +408,58 @@ int main(void) {
       int16_t delta = curr - prev;
       attackInput += delta;
       sprintf(textBuffer, "%d00 ms", attackInput);
-
       SH1106_GotoXY(0, 19);
-      SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
       SH1106_UpdateScreen();
-      attackCoeff = 100 * attackInput + 1;
+      attackCoeff = 100 * attackInput;
       if (enterFlag == 1) {
         enterFlag = 0;
         vibratoCounter = 0;
-        vibratoState = 0;
       }
     }
 
+    /* Third tap: set Decay Magnitude */
+
+    if (vibratoCounter == 3) {
+
+      sprintf(textBuffer, "DECAY MAG: ");
+      SH1106_Clear();
+      SH1106_GotoXY(0, 0);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      prev = curr;
+      curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
+      int16_t delta = curr - prev;
+      decayVal -= (0.01 * (float)delta);
+      sprintf(textBuffer, " %.2f", decayVal);
+      SH1106_GotoXY(0, 19);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      SH1106_UpdateScreen();
+    }
+
+    if (vibratoCounter == 4) {
+
+      sprintf(textBuffer, "DECAY TIME: ");
+      SH1106_Clear();
+      SH1106_GotoXY(0, 0);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      prev = curr;
+      curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
+      int16_t delta = curr - prev;
+      decayTim += delta * 100;
+      sprintf(textBuffer, " %d", decayTim);
+      SH1106_GotoXY(0, 19);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      SH1106_UpdateScreen();
+    }
+
     /* matrix scan + buffer filling */
-    if (scanFlag == 1 && vibratoState == 0) {
+    if (scanFlag == 1 && vibratoCounter == 0) {
       scanFlag = 0;
       for (uint8_t i = 0; i < 8; i++) {
         HAL_GPIO_WritePin(GPIOA, 0x00FF, 0);
         HAL_GPIO_WritePin(GPIOA, 1 << i, 1);
         /* Give time, if you skip this loop you will get ghost notes */
-        for (uint8_t d = 0; d < 100; d++) {
+        for (uint8_t d = 0; d < 150; d++) {
           __NOP();
         }
         for (uint8_t j = 0; j < 6; j++) {
@@ -410,6 +472,7 @@ int main(void) {
               phaseStep = phaseTable[i][j];
               tapFlag = 1;
               attack = 0.0f;
+              adsrSM = 0;
             } else {
               phaseStep = 0;
               tapFlag = 0;
@@ -418,14 +481,34 @@ int main(void) {
         }
       }
     }
-    // tapFlag = 0;
+
+    /* ADSR State machine */
 
     if (countFlag == 1) {
       countFlag = 0;
-      if (tapFlag && attack < 1.0f) {
-        attack += 1.0f / (48 * attackCoeff);
-        if (attack >= 1.0f)
-          attack = 1.0f;
+
+      switch (adsrSM) {
+      case 0:
+        if (tapFlag == 1) {
+          if (attackCoeff == 0) {
+            attack = 1.0f;
+          } else {
+            attack += 1.0f / (48 * attackCoeff);
+          }
+          adsrEnvelope = attack;
+          if (attack >= 1.0f) {
+            attack = 1.0f;
+            adsrSM = 1;
+          }
+        }
+        break;
+
+      case 1:
+        adsrEnvelope -= (1.0 - decayVal) / (48 * (decayTim + 1));
+        if (adsrEnvelope <= decayVal) {
+          adsrSM = 2;
+        }
+        break;
       }
     }
     /* USER CODE END WHILE */
