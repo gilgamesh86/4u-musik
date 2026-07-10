@@ -30,7 +30,6 @@
 #include "stm32g4xx_hal_gpio.h"
 #include "stm32g4xx_hal_tim.h"
 #include <stdio.h>
-#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -68,18 +67,29 @@ TIM_HandleTypeDef htim4;
 TIM_HandleTypeDef htim7;
 
 /* USER CODE BEGIN PV */
+
+/* FLAGZ!!! */
+volatile uint8_t countFlag = 0;
+volatile uint8_t tapFlag = 0;
 volatile uint8_t flagSet = 0;
 volatile uint8_t mainTimFlag = 0;
 volatile uint8_t scanFlag = 0;
-uint8_t prevState[8][6] = {0};
 
-volatile uint32_t phaseAcc = 0;
-volatile uint32_t phaseAcc2 = 0;
-volatile uint32_t phaseStep2 = 0;
-volatile uint32_t phaseStep = 0;
-volatile int32_t vibrato = 0;
+/* DDS Variables */
+typedef struct {
+  uint32_t accumulator;
+  uint32_t step;
+} dds;
+
+volatile dds mainOssy = {0, 0}; /* ossy = oscillator */
+volatile dds vibrato = {0, 0};
+
+/* Buffers */
 int16_t bigassBuffer[512] = {0};
-const int16_t aaaaSample[326] = {
+
+/* Kasane Teto voice sample one iteration (completely optional btw) */
+
+/* const int16_t aaaaSample[326] = {
     510,    510,    690,    690,    888,    888,    1212,   1212,   1541,
     1541,   1849,   1849,   2017,   2017,   2086,   2086,   1918,   1918,
     1719,   1719,   1436,   1436,   1027,   1027,   490,    490,    -71,
@@ -117,6 +127,11 @@ const int16_t aaaaSample[326] = {
     3964,   3964,   3315,   3315,   2574,   2574,   1870,   1870,   1360,
     1360,   994,    994,    642,    642,    325,    325,    166,    166,
     182,    182};
+
+*/
+
+/* Phase Table (basically the notes matched to the phase steps ) */
+
 uint32_t phaseTable[8][6] = {
     {15624207, 24801882, 39370534, 62496826, 99207528, 157482134},
     {16553270, 26276679, 41711627, 66213081, 105106715, 166846509},
@@ -127,18 +142,24 @@ uint32_t phaseTable[8][6] = {
     {22095965, 35075158, 55678342, 88383859, 140300631, 222713370},
     {23409859, 37160835, 58989149, 93639437, 148643341, 235956596},
 };
-volatile uint32_t counter;
 
-volatile float attack = 0.0f;
-volatile float decayVal = 1.0f;
-volatile int16_t decayTim = 0;
+/* ADSR Envelope variables */
 
-volatile uint8_t countFlag;
-volatile uint8_t tapFlag;
+typedef struct {
+  uint8_t state;
+  uint16_t attack;
+  uint16_t decay;
+  float sustain;
+  uint16_t release;
+  volatile float value;
+} envelope;
+
+envelope adsr = {0, 0, 0, 1.0f, 0, 0.0f};
+
+/* Random variables (no grouping) */
 uint16_t encoderCount = 0;
-volatile uint8_t enterFlag = 0;
-float adsrEnvelope = 0.0f;
-uint8_t adsrSM = 0;
+uint8_t prevState[8][6] = {0};
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -155,8 +176,6 @@ static void MX_TIM7_Init(void);
 static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
 
-void countUp(void) { counter++; }
-
 void fillFirstHalf() {
   int32_t smallassBufferIN[128] = {0};
   int32_t smallassBufferOUT[128] = {0};
@@ -164,25 +183,26 @@ void fillFirstHalf() {
   int32_t vibratoBuf[128];
 
   for (int i = 0; i < 128; i++) {
-    phaseAcc2Buf[i] = phaseAcc2;
-    phaseAcc2 += phaseStep2;
+    phaseAcc2Buf[i] = vibrato.accumulator;
+    vibrato.accumulator += vibrato.step;
   }
 
   HAL_CORDIC_Calculate(&hcordic, phaseAcc2Buf, vibratoBuf, 128, HAL_MAX_DELAY);
 
   // Pass 2: pure arithmetic, build tone phase using precomputed vibrato
   for (int i = 0; i < 128; i++) {
-    smallassBufferIN[i] = phaseAcc;
-    phaseAcc +=
-        phaseStep + (int32_t)((int64_t)vibratoBuf[i] * phaseStep >> 31) / 100;
+    smallassBufferIN[i] = mainOssy.accumulator;
+    mainOssy.accumulator +=
+        mainOssy.step +
+        (int32_t)((int64_t)vibratoBuf[i] * mainOssy.step >> 31) / 100;
   }
 
   HAL_CORDIC_Calculate(&hcordic, smallassBufferIN, smallassBufferOUT, 128,
                        HAL_MAX_DELAY);
 
   for (int i = 0; i < 128; i++) {
-    bigassBuffer[2 * i] = (smallassBufferOUT[i] >> 18) * adsrEnvelope;
-    bigassBuffer[(2 * i) + 1] = (smallassBufferOUT[i] >> 18) * adsrEnvelope;
+    bigassBuffer[2 * i] = (smallassBufferOUT[i] >> 18) * adsr.value;
+    bigassBuffer[(2 * i) + 1] = (smallassBufferOUT[i] >> 18) * adsr.value;
   }
 
   /* Kasane teto just in case you need her
@@ -206,36 +226,41 @@ void fillSecondHalf() {
   int32_t vibratoBuf[128];
 
   for (int i = 0; i < 128; i++) {
-    phaseAcc2Buf[i] = phaseAcc2;
-    phaseAcc2 += phaseStep2;
+    phaseAcc2Buf[i] = vibrato.accumulator;
+    vibrato.accumulator += vibrato.step;
   }
 
   HAL_CORDIC_Calculate(&hcordic, phaseAcc2Buf, vibratoBuf, 128, HAL_MAX_DELAY);
 
+  // Pass 2: pure arithmetic, build tone phase using precomputed vibrato
   for (int i = 0; i < 128; i++) {
-    smallassBufferIN[i] = phaseAcc;
-    phaseAcc +=
-        phaseStep + (int32_t)((int64_t)vibratoBuf[i] * phaseStep >> 31) / 100;
+    smallassBufferIN[i] = mainOssy.accumulator;
+    mainOssy.accumulator +=
+        mainOssy.step +
+        (int32_t)((int64_t)vibratoBuf[i] * mainOssy.step >> 31) / 100;
   }
 
   HAL_CORDIC_Calculate(&hcordic, smallassBufferIN, smallassBufferOUT, 128,
                        HAL_MAX_DELAY);
 
   for (int i = 0; i < 128; i++) {
-    bigassBuffer[(2 * i) + 256] = (smallassBufferOUT[i] >> 18) * adsrEnvelope;
-    bigassBuffer[(2 * i) + 257] = (smallassBufferOUT[i] >> 18) * adsrEnvelope;
+    bigassBuffer[(2 * i) + 256] = (smallassBufferOUT[i] >> 18) * adsr.value;
+    bigassBuffer[(2 * i) + 257] = (smallassBufferOUT[i] >> 18) * adsr.value;
   }
-  /* kasane teto, just in case
+
+  /* Kasane teto just in case you need her
+
   for (int i = 0; i < 128; i++) {
     uint8_t i2 = ((uint64_t)phaseAcc * 163) >> 32;
-    bigassBuffer[2 * i + 256] = aaaaSample[2 * i2] >> 2;
-    bigassBuffer[(2 * i) + 257] = aaaaSample[2 * i2 + 1] >> 2;
+    bigassBuffer[2 * i] = aaaaSample[2 * i2] >> 2;
+    bigassBuffer[(2 * i) + 1] = aaaaSample[(2 * i2) + 1] >> 2;
+
     HAL_CORDIC_Calculate(&hcordic, &phaseAcc2, &vibrato, 1, HAL_MAX_DELAY);
     phaseAcc2 += phaseStep2;
     phaseAcc += phaseStep + (int32_t)((int64_t)vibrato * phaseStep >> 31) / 100;
-  } */
+  }
+  */
 }
-
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -298,7 +323,7 @@ int main(void) {
   HAL_TIM_Base_Start_IT(&htim7);
   HAL_TIM_Base_Start_IT(&htim2);
   HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL);
-  HAL_I2S_Transmit_DMA(&hi2s2, bigassBuffer, 512);
+  HAL_I2S_Transmit_DMA(&hi2s2, (uint16_t *)bigassBuffer, 512);
   SH1106_Init();
   char textBuffer[50] = {0};
   sprintf(textBuffer, "Hi lol");
@@ -309,14 +334,11 @@ int main(void) {
   uint8_t vibratoPrev = 0;
   uint8_t vibratoCurr = 0;
   uint8_t vibratoCounter = 0;
-  uint16_t attackCoeff = 1;
 
   int16_t vibratoInputI = 0;
-  int16_t attackInput = 0;
   int16_t prev = 0;
   int16_t curr = 0;
   uint32_t lastVibratoChangeTime = 0;
-  uint16_t release = 0;
   uint8_t pressed[8][6] = {0};
   uint32_t lastKeyTime[8][6] = {0};
   HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL);
@@ -392,11 +414,7 @@ int main(void) {
       SH1106_GotoXY(0, 19);
       SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
       SH1106_UpdateScreen();
-      phaseStep2 = vibratoInputI * 89478;
-      if (enterFlag == 1) {
-        enterFlag = 0;
-        vibratoCounter = 0;
-      }
+      vibrato.step = vibratoInputI * 89478;
     }
 
     /* second tap: setting Attack */
@@ -409,19 +427,14 @@ int main(void) {
       prev = curr;
       curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
       int16_t delta = curr - prev;
-      attackInput += delta;
-      sprintf(textBuffer, "%d00 ms", attackInput);
+      adsr.attack += delta * 100;
+      sprintf(textBuffer, "%d ms", adsr.attack);
       SH1106_GotoXY(0, 19);
       SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
       SH1106_UpdateScreen();
-      attackCoeff = 100 * attackInput;
-      if (enterFlag == 1) {
-        enterFlag = 0;
-        vibratoCounter = 0;
-      }
     }
 
-    /* Third tap: set Decay Magnitude */
+    /* Third tap: set Sustain */
 
     if (vibratoCounter == 3) {
 
@@ -432,12 +445,14 @@ int main(void) {
       prev = curr;
       curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
       int16_t delta = curr - prev;
-      decayVal -= (0.01f * delta);
-      sprintf(textBuffer, " %.2f", decayVal);
+      adsr.sustain -= (0.01f * (float)delta);
+      sprintf(textBuffer, " %.2f", adsr.sustain);
       SH1106_GotoXY(0, 19);
       SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
       SH1106_UpdateScreen();
     }
+
+    /* 4th tap: set Decay */
 
     if (vibratoCounter == 4) {
 
@@ -448,12 +463,14 @@ int main(void) {
       prev = curr;
       curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
       int16_t delta = curr - prev;
-      decayTim += delta * 100;
-      sprintf(textBuffer, " %d", decayTim);
+      adsr.decay += delta * 100;
+      sprintf(textBuffer, " %d", adsr.decay);
       SH1106_GotoXY(0, 19);
       SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
       SH1106_UpdateScreen();
     }
+
+    /* 5th tap: set Release */
 
     if (vibratoCounter == 5) {
       sprintf(textBuffer, "RELEASE TIME: ");
@@ -463,14 +480,15 @@ int main(void) {
       prev = curr;
       curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
       int16_t delta = curr - prev;
-      release += delta * 100;
-      sprintf(textBuffer, " %d", release);
+      adsr.release += delta * 100;
+      sprintf(textBuffer, " %d", adsr.release);
       SH1106_GotoXY(0, 19);
       SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
       SH1106_UpdateScreen();
     }
 
     /* matrix scan + buffer filling */
+
     if (vibratoCounter == 0) {
       if (scanFlag == 1) {
         scanFlag = 0;
@@ -490,13 +508,12 @@ int main(void) {
                 lastKeyTime[i][j] = HAL_GetTick();
 
                 if (pressed[i][j]) {
-                  phaseStep = phaseTable[i][j];
+                  mainOssy.step = phaseTable[i][j];
                   tapFlag = 1;
-                  attack = 0.0f;
-                  adsrSM = 0;
+                  adsr.state = 0;
                 } else {
                   tapFlag = 0;
-                  adsrSM = 3;
+                  adsr.state = 3;
                 }
               }
             }
@@ -509,38 +526,37 @@ int main(void) {
     if (countFlag == 1) {
       countFlag = 0;
 
-      switch (adsrSM) {
+      switch (adsr.state) {
       case 0:
         if (tapFlag == 1) {
-          if (attackCoeff == 0) {
-            attack = 1.0f;
+          if (adsr.attack == 0) {
+            adsr.value = 1.0f;
           } else {
-            attack += 1.0f / (48 * attackCoeff);
+            adsr.value += 1.0f / (48 * adsr.attack);
           }
-          adsrEnvelope = attack;
-          if (attack >= 1.0f) {
-            attack = 1.0f;
-            adsrSM = 1;
+          if (adsr.value >= 1.0f) {
+            adsr.value = 1.0f;
+            adsr.state = 1;
           }
         }
         break;
 
       case 1:
-        adsrEnvelope -= (1.0f - decayVal) / (48 * (decayTim + 1));
-        if (adsrEnvelope <= decayVal) {
-          adsrSM = 2;
+        adsr.value -= (1.0f - adsr.sustain) / (48 * (adsr.decay + 1));
+        if (adsr.value <= adsr.sustain) {
+          adsr.state = 2;
         }
         break;
 
       case 2:
-        adsrEnvelope = decayVal;
+        adsr.value = adsr.sustain;
         break;
 
       case 3:
-        if (adsrEnvelope > 0) {
-          adsrEnvelope -= decayVal / (48 * release);
+        if (adsr.value > 0) {
+          adsr.value -= adsr.sustain / (48 * adsr.release);
         } else {
-          adsrEnvelope = 0;
+          adsr.value = 0;
         }
         break;
       }
@@ -1008,7 +1024,6 @@ static void MX_GPIO_Init(void) {
 /* USER CODE BEGIN 4 */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
   if (htim->Instance == TIM7) {
-    countUp();
     countFlag = 1;
   }
   if (htim->Instance == TIM4) {
@@ -1016,12 +1031,6 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
   }
   if (htim->Instance == TIM2) {
     scanFlag = 1;
-  }
-}
-
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
-  if (GPIO_Pin == GPIO_PIN_13) {
-    enterFlag = 1;
   }
 }
 
