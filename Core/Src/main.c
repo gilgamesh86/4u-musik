@@ -181,8 +181,8 @@ void fillFirstHalf() {
                        HAL_MAX_DELAY);
 
   for (int i = 0; i < 128; i++) {
-    bigassBuffer[2 * i] = (smallassBufferOUT[i] >> 16) * adsrEnvelope;
-    bigassBuffer[(2 * i) + 1] = (smallassBufferOUT[i] >> 16) * adsrEnvelope;
+    bigassBuffer[2 * i] = (smallassBufferOUT[i] >> 18) * adsrEnvelope;
+    bigassBuffer[(2 * i) + 1] = (smallassBufferOUT[i] >> 18) * adsrEnvelope;
   }
 
   /* Kasane teto just in case you need her
@@ -222,8 +222,8 @@ void fillSecondHalf() {
                        HAL_MAX_DELAY);
 
   for (int i = 0; i < 128; i++) {
-    bigassBuffer[(2 * i) + 256] = (smallassBufferOUT[i] >> 16) * adsrEnvelope;
-    bigassBuffer[(2 * i) + 257] = (smallassBufferOUT[i] >> 16) * adsrEnvelope;
+    bigassBuffer[(2 * i) + 256] = (smallassBufferOUT[i] >> 18) * adsrEnvelope;
+    bigassBuffer[(2 * i) + 257] = (smallassBufferOUT[i] >> 18) * adsrEnvelope;
   }
   /* kasane teto, just in case
   for (int i = 0; i < 128; i++) {
@@ -316,6 +316,9 @@ int main(void) {
   int16_t prev = 0;
   int16_t curr = 0;
   uint32_t lastVibratoChangeTime = 0;
+  uint16_t release = 0;
+  uint8_t pressed[8][6] = {0};
+  uint32_t lastKeyTime[8][6] = {0};
   HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL);
   /* USER CODE END 2 */
 
@@ -368,7 +371,7 @@ int main(void) {
     vibratoCurr = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_14);
     if (vibratoCurr == 0 && vibratoPrev == 1) {
       if ((HAL_GetTick() - lastVibratoChangeTime) > 50) {
-        vibratoCounter = (vibratoCounter + 1) % 5;
+        vibratoCounter = (vibratoCounter + 1) % 6;
         lastVibratoChangeTime = HAL_GetTick();
       }
     }
@@ -422,14 +425,14 @@ int main(void) {
 
     if (vibratoCounter == 3) {
 
-      sprintf(textBuffer, "DECAY MAG: ");
+      sprintf(textBuffer, "SUSTAIN: ");
       SH1106_Clear();
       SH1106_GotoXY(0, 0);
       SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
       prev = curr;
       curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
       int16_t delta = curr - prev;
-      decayVal -= (0.01 * (float)delta);
+      decayVal -= (0.01f * delta);
       sprintf(textBuffer, " %.2f", decayVal);
       SH1106_GotoXY(0, 19);
       SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
@@ -452,36 +455,55 @@ int main(void) {
       SH1106_UpdateScreen();
     }
 
+    if (vibratoCounter == 5) {
+      sprintf(textBuffer, "RELEASE TIME: ");
+      SH1106_Clear();
+      SH1106_GotoXY(0, 0);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      prev = curr;
+      curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
+      int16_t delta = curr - prev;
+      release += delta * 100;
+      sprintf(textBuffer, " %d", release);
+      SH1106_GotoXY(0, 19);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      SH1106_UpdateScreen();
+    }
+
     /* matrix scan + buffer filling */
-    if (scanFlag == 1 && vibratoCounter == 0) {
-      scanFlag = 0;
-      for (uint8_t i = 0; i < 8; i++) {
-        HAL_GPIO_WritePin(GPIOA, 0x00FF, 0);
-        HAL_GPIO_WritePin(GPIOA, 1 << i, 1);
-        /* Give time, if you skip this loop you will get ghost notes */
-        for (uint8_t d = 0; d < 150; d++) {
-          __NOP();
-        }
-        for (uint8_t j = 0; j < 6; j++) {
-          uint8_t pressed = HAL_GPIO_ReadPin(GPIOB, (1 << j));
+    if (vibratoCounter == 0) {
+      if (scanFlag == 1) {
+        scanFlag = 0;
+        for (uint8_t i = 0; i < 8; i++) {
+          GPIOA->BSRR = (0x00FF << 16) | 1 << i;
+          /* Give time, if you skip this loop you will get ghost notes */
+          for (uint16_t d = 0; d < 1680; d++) {
+            __NOP();
+          }
 
-          if (pressed != prevState[i][j]) {
-            prevState[i][j] = pressed;
+          for (uint8_t j = 0; j < 6; j++) {
+            pressed[i][j] = HAL_GPIO_ReadPin(GPIOB, (1 << j));
 
-            if (pressed) {
-              phaseStep = phaseTable[i][j];
-              tapFlag = 1;
-              attack = 0.0f;
-              adsrSM = 0;
-            } else {
-              phaseStep = 0;
-              tapFlag = 0;
+            if (pressed[i][j] != prevState[i][j]) {
+              if (HAL_GetTick() - lastKeyTime[i][j] > 20) {
+                prevState[i][j] = pressed[i][j];
+                lastKeyTime[i][j] = HAL_GetTick();
+
+                if (pressed[i][j]) {
+                  phaseStep = phaseTable[i][j];
+                  tapFlag = 1;
+                  attack = 0.0f;
+                  adsrSM = 0;
+                } else {
+                  tapFlag = 0;
+                  adsrSM = 3;
+                }
+              }
             }
           }
         }
       }
     }
-
     /* ADSR State machine */
 
     if (countFlag == 1) {
@@ -504,9 +526,21 @@ int main(void) {
         break;
 
       case 1:
-        adsrEnvelope -= (1.0 - decayVal) / (48 * (decayTim + 1));
+        adsrEnvelope -= (1.0f - decayVal) / (48 * (decayTim + 1));
         if (adsrEnvelope <= decayVal) {
           adsrSM = 2;
+        }
+        break;
+
+      case 2:
+        adsrEnvelope = decayVal;
+        break;
+
+      case 3:
+        if (adsrEnvelope > 0) {
+          adsrEnvelope -= decayVal / (48 * release);
+        } else {
+          adsrEnvelope = 0;
         }
         break;
       }
