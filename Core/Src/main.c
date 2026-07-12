@@ -85,7 +85,7 @@ volatile dds mainOssy = {0, 0}; /* ossy = oscillator */
 volatile dds vibrato = {0, 0};
 
 /* Buffers */
-int16_t bigassBuffer[512] = {0};
+volatile int16_t bigassBuffer[512] = {0};
 
 /* Kasane Teto voice sample one iteration (completely optional btw) */
 
@@ -159,6 +159,9 @@ envelope adsr = {0, 0, 0, 1.0f, 0, 0.0f};
 /* Random variables (no grouping) */
 uint16_t encoderCount = 0;
 uint8_t prevState[8][6] = {0};
+volatile uint32_t cyclesFirstHalf, cyclesSecondHalf;
+volatile uint32_t maxCyclesFirstHalf,
+    maxCyclesSecondHalf; // worst-case tracking
 
 /* USER CODE END PV */
 
@@ -175,6 +178,12 @@ static void MX_ADC2_Init(void);
 static void MX_TIM7_Init(void);
 static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
+
+void DWT_Init(void) {
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
 
 void fillFirstHalf() {
   int32_t smallassBufferIN[128] = {0};
@@ -275,6 +284,7 @@ void fillSecondHalf() {
 int main(void) {
 
   /* USER CODE BEGIN 1 */
+  DWT_Init();
   SystemCoreClockUpdate();
 
   /* USER CODE END 1 */
@@ -553,8 +563,10 @@ int main(void) {
         break;
 
       case 3:
-        if (adsr.value > 0) {
-          adsr.value -= adsr.sustain / (48 * adsr.release);
+        if (adsr.release == 0) {
+          adsr.value = 0;
+        } else if (adsr.value > 0) {
+          adsr.value -= 1.0f / (48 * adsr.release);
         } else {
           adsr.value = 0;
         }
@@ -1034,9 +1046,21 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
   }
 }
 
-void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) { fillFirstHalf(); }
-void HAL_I2S_TxCpltCallback(I2S_HandleTypeDef *hi2s) { fillSecondHalf(); }
+void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
+  uint32_t start = DWT->CYCCNT;
+  fillFirstHalf();
+  uint32_t cycles = DWT->CYCCNT - start;
+  if (cycles > maxCyclesFirstHalf)
+    maxCyclesFirstHalf = cycles;
+}
 
+void HAL_I2S_TxCpltCallback(I2S_HandleTypeDef *hi2s) {
+  uint32_t start = DWT->CYCCNT;
+  fillSecondHalf();
+  uint32_t cycles = DWT->CYCCNT - start;
+  if (cycles > maxCyclesSecondHalf)
+    maxCyclesSecondHalf = cycles;
+}
 /* USER CODE END 4 */
 
 /**
