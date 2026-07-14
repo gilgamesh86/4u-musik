@@ -27,13 +27,34 @@
 #include "stm32g431xx.h"
 #include "stm32g4xx_hal.h"
 #include "stm32g4xx_hal_adc.h"
+#include "stm32g4xx_hal_cordic.h"
+#include "stm32g4xx_hal_def.h"
 #include "stm32g4xx_hal_gpio.h"
+#include "stm32g4xx_hal_rng.h"
 #include "stm32g4xx_hal_tim.h"
+#include <stdint.h>
 #include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef enum { FIRST_HALF = 0, SECOND_HALF = 256 } half;
+
+typedef struct {
+  uint32_t accumulator;
+  uint32_t step;
+} dds;
+
+typedef struct {
+  uint8_t state;
+  uint16_t attack;
+  uint16_t decay;
+  float sustain;
+  uint16_t release;
+  volatile float value;
+} envelope;
+
+typedef volatile uint8_t flag;
 
 /* USER CODE END PTD */
 
@@ -61,6 +82,8 @@ DMA_HandleTypeDef hdma_i2c1_tx;
 I2S_HandleTypeDef hi2s2;
 DMA_HandleTypeDef hdma_spi2_tx;
 
+RNG_HandleTypeDef hrng;
+
 TIM_HandleTypeDef htim1;
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim4;
@@ -69,27 +92,24 @@ TIM_HandleTypeDef htim7;
 /* USER CODE BEGIN PV */
 
 /* FLAGZ!!! */
-volatile uint8_t countFlag = 0;
-volatile uint8_t tapFlag = 0;
-volatile uint8_t flagSet = 0;
-volatile uint8_t mainTimFlag = 0;
-volatile uint8_t scanFlag = 0;
+flag countFlag = 0;
+flag tapFlag = 0;
+flag flagSet = 0;
+flag mainTimFlag = 0;
+flag scanFlag = 0;
+flag gachaFlag = 0;
 
 /* DDS Variables */
-typedef struct {
-  uint32_t accumulator;
-  uint32_t step;
-} dds;
 
-volatile dds mainOssy = {0, 0}; /* ossy = oscillator */
-volatile dds vibrato = {0, 0};
+volatile dds mainOssy[8] = {0}; /* max 8 oscillators */
+volatile dds vibrato = {0};     /* only one vibrato for each unison voice */
 
 /* Buffers */
 volatile int16_t bigassBuffer[512] = {0};
+volatile int32_t unisonBuffer[256][8] = {0};
+/* Kasane Teto voice sample (5% drop rate) */
 
-/* Kasane Teto voice sample one iteration (completely optional btw) */
-
-/* const int16_t aaaaSample[326] = {
+const int16_t aaaaSample[326] = {
     510,    510,    690,    690,    888,    888,    1212,   1212,   1541,
     1541,   1849,   1849,   2017,   2017,   2086,   2086,   1918,   1918,
     1719,   1719,   1436,   1436,   1027,   1027,   490,    490,    -71,
@@ -128,8 +148,6 @@ volatile int16_t bigassBuffer[512] = {0};
     1360,   994,    994,    642,    642,    325,    325,    166,    166,
     182,    182};
 
-*/
-
 /* Phase Table (basically the notes matched to the phase steps ) */
 
 uint32_t phaseTable[8][6] = {
@@ -145,23 +163,14 @@ uint32_t phaseTable[8][6] = {
 
 /* ADSR Envelope variables */
 
-typedef struct {
-  uint8_t state;
-  uint16_t attack;
-  uint16_t decay;
-  float sustain;
-  uint16_t release;
-  volatile float value;
-} envelope;
-
 envelope adsr = {0, 0, 0, 1.0f, 0, 0.0f};
 
 /* Random variables (no grouping) */
 uint16_t encoderCount = 0;
 uint8_t prevState[8][6] = {0};
-volatile uint32_t cyclesFirstHalf, cyclesSecondHalf;
-volatile uint32_t maxCyclesFirstHalf,
-    maxCyclesSecondHalf; // worst-case tracking
+volatile uint8_t voiceCount = 1; /* default voice = 1 */
+volatile uint8_t detune = 0;
+volatile uint8_t shiftNo = 0;
 
 /* USER CODE END PV */
 
@@ -177,13 +186,65 @@ static void MX_I2C1_Init(void);
 static void MX_ADC2_Init(void);
 static void MX_TIM7_Init(void);
 static void MX_TIM1_Init(void);
+static void MX_RNG_Init(void);
 /* USER CODE BEGIN PFP */
 
-void DWT_Init(void) {
-  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-  DWT->CYCCNT = 0;
-  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+void unisonFill(int8_t unisonCount, int8_t detune, half position,
+                uint8_t shift) {
+  uint32_t t0 = DWT->CYCCNT;
+  static int32_t phaseAcc2Buf[128];
+  static int32_t vibratoBuf[128];
+  for (uint8_t j = 0; j < 128; j++) {
+    phaseAcc2Buf[j] = vibrato.accumulator;
+    vibrato.accumulator += vibrato.step;
+  }
+  HAL_CORDIC_Calculate(&hcordic, phaseAcc2Buf, vibratoBuf, 128, HAL_MAX_DELAY);
+
+  for (int8_t i = 0; i < unisonCount; i++) {
+
+    static int32_t smallassBufferIN[128] = {0};
+    static int32_t smallassBufferOUT[128] = {0};
+    for (uint8_t j = 0; j < 128; j++) {
+      smallassBufferIN[j] = mainOssy[i].accumulator;
+      if (i < unisonCount / 2) {
+        mainOssy[i].accumulator +=
+            mainOssy[i].step +
+            ((int32_t)((int64_t)vibratoBuf[j] * mainOssy[i].step >> 31) / 100) +
+            ((i - (unisonCount / 2)) * detune * mainOssy[i].step / 100);
+      } else {
+        mainOssy[i].accumulator +=
+            mainOssy[i].step +
+            ((int32_t)((int64_t)vibratoBuf[j] * mainOssy[i].step >> 31) / 100) +
+            ((i + 1 - (unisonCount / 2)) * detune * mainOssy[i].step / 100);
+      }
+    }
+    HAL_CORDIC_Calculate(&hcordic, smallassBufferIN, smallassBufferOUT, 128,
+                         HAL_MAX_DELAY);
+    for (uint8_t j = 0; j < 128; j++) {
+      unisonBuffer[j][i] = smallassBufferOUT[j];
+    }
+  }
+
+  for (uint8_t i = 0; i < 128; i++) {
+    int32_t mix = 0;
+    for (uint8_t j = 0; j < unisonCount; j++) {
+      mix += (unisonBuffer[i][j] >> shift) >> 18;
+    }
+    int16_t sample = (int16_t)(mix * adsr.value);
+    bigassBuffer[(2 * i) + position] = sample;
+    bigassBuffer[(2 * i) + 1 + position] = sample;
+  }
+  uint32_t t1 = DWT->CYCCNT;
+  static uint32_t maxCycles = 0;
+  uint32_t elapsed = t1 - t0;
+  if (elapsed > maxCycles)
+    maxCycles = elapsed;
 }
+
+/* fill first/second half walked so that fill unison could run, top 10 respect
+ * moments */
+
+/*
 
 void fillFirstHalf() {
   int32_t smallassBufferIN[128] = {0};
@@ -213,19 +274,6 @@ void fillFirstHalf() {
     bigassBuffer[2 * i] = (smallassBufferOUT[i] >> 18) * adsr.value;
     bigassBuffer[(2 * i) + 1] = (smallassBufferOUT[i] >> 18) * adsr.value;
   }
-
-  /* Kasane teto just in case you need her
-
-  for (int i = 0; i < 128; i++) {
-    uint8_t i2 = ((uint64_t)phaseAcc * 163) >> 32;
-    bigassBuffer[2 * i] = aaaaSample[2 * i2] >> 2;
-    bigassBuffer[(2 * i) + 1] = aaaaSample[(2 * i2) + 1] >> 2;
-
-    HAL_CORDIC_Calculate(&hcordic, &phaseAcc2, &vibrato, 1, HAL_MAX_DELAY);
-    phaseAcc2 += phaseStep2;
-    phaseAcc += phaseStep + (int32_t)((int64_t)vibrato * phaseStep >> 31) / 100;
-  }
-  */
 }
 
 void fillSecondHalf() {
@@ -256,20 +304,30 @@ void fillSecondHalf() {
     bigassBuffer[(2 * i) + 256] = (smallassBufferOUT[i] >> 18) * adsr.value;
     bigassBuffer[(2 * i) + 257] = (smallassBufferOUT[i] >> 18) * adsr.value;
   }
-
-  /* Kasane teto just in case you need her
-
-  for (int i = 0; i < 128; i++) {
-    uint8_t i2 = ((uint64_t)phaseAcc * 163) >> 32;
-    bigassBuffer[2 * i] = aaaaSample[2 * i2] >> 2;
-    bigassBuffer[(2 * i) + 1] = aaaaSample[(2 * i2) + 1] >> 2;
-
-    HAL_CORDIC_Calculate(&hcordic, &phaseAcc2, &vibrato, 1, HAL_MAX_DELAY);
-    phaseAcc2 += phaseStep2;
-    phaseAcc += phaseStep + (int32_t)((int64_t)vibrato * phaseStep >> 31) / 100;
-  }
-  */
 }
+
+ */
+
+/* Kasane Teto mode (legendary drop: 5% drop rate on boot) */
+
+/*
+void tetoMode(half position) {
+  int32_t vibratoOUT;
+  uint8_t i2 = 0;
+  for (int i = 0; i < 128; i++) {
+    i2 = ((uint64_t)mainOssy.step * 163) >> 32;
+    bigassBuffer[(2 * i) + position] = aaaaSample[2 * i2] >> 2;
+    bigassBuffer[(2 * i) + 1 + position] = aaaaSample[(2 * i2) + 1] >> 2;
+    HAL_CORDIC_Calculate(&hcordic, (int32_t *)vibrato.step, &vibratoOUT, 1,
+                         HAL_MAX_DELAY);
+    vibrato.accumulator += vibrato.step;
+    mainOssy.accumulator +=
+        mainOssy.step +
+        (int32_t)((int64_t)vibratoOUT * mainOssy.step >> 31) / 100;
+  }
+}
+
+ */
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -284,7 +342,6 @@ void fillSecondHalf() {
 int main(void) {
 
   /* USER CODE BEGIN 1 */
-  DWT_Init();
   SystemCoreClockUpdate();
 
   /* USER CODE END 1 */
@@ -303,7 +360,9 @@ int main(void) {
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -317,7 +376,19 @@ int main(void) {
   MX_ADC2_Init();
   MX_TIM7_Init();
   MX_TIM1_Init();
+  MX_RNG_Init();
   /* USER CODE BEGIN 2 */
+
+  /* LEGENDARY KASANE TETO MODE GACHA: 5% DROP RATE  */
+  uint32_t gacha = 0;
+
+  HAL_RNG_GenerateRandomNumber(&hrng, &gacha);
+  if (gacha % 20 == 1) {
+    gachaFlag = 1;
+  } else {
+    gachaFlag = 0;
+  }
+
   CORDIC_ConfigTypeDef cordic;
   cordic.Function = CORDIC_FUNCTION_SINE;
   cordic.Scale = CORDIC_SCALE_0;
@@ -336,9 +407,6 @@ int main(void) {
   HAL_I2S_Transmit_DMA(&hi2s2, (uint16_t *)bigassBuffer, 512);
   SH1106_Init();
   char textBuffer[50] = {0};
-  sprintf(textBuffer, "Hi lol");
-  SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
-  SH1106_UpdateScreen();
 
   uint32_t textCounter = 1;
   uint8_t vibratoPrev = 0;
@@ -352,6 +420,7 @@ int main(void) {
   uint8_t pressed[8][6] = {0};
   uint32_t lastKeyTime[8][6] = {0};
   HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL);
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -370,32 +439,68 @@ int main(void) {
       }
     }
 
-    /* init sequence */
+    /* init sequence (normie mode) */
 
-    if (textCounter == 5) {
-      sprintf(textBuffer, "hope ya fine");
-      SH1106_GotoXY(16, 19);
-      SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
-      SH1106_UpdateScreen();
-    }
+    if (gachaFlag == 0) {
+      if (textCounter == 2) {
+        SH1106_GotoXY(0, 0);
+        sprintf(textBuffer, "Hi lol");
+        SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+        SH1106_UpdateScreen();
+      }
+      if (textCounter == 5) {
+        sprintf(textBuffer, "hope ya fine");
+        SH1106_GotoXY(16, 19);
+        SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
+        SH1106_UpdateScreen();
+      }
 
-    if (textCounter == 10) {
-      sprintf(textBuffer, "Welcome to synth");
-      SH1106_GotoXY(6, 31);
-      SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
-      SH1106_UpdateScreen();
-    }
+      if (textCounter == 10) {
+        sprintf(textBuffer, "Welcome to synth");
+        SH1106_GotoXY(6, 31);
+        SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
+        SH1106_UpdateScreen();
+      }
 
-    if (textCounter == 15) {
-      sprintf(textBuffer, "Press button");
-      SH1106_Clear();
-      SH1106_GotoXY(0, 0);
-      SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
-      sprintf(textBuffer, "to cycle controls");
-      SH1106_GotoXY(0, 11);
-      SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
-      SH1106_UpdateScreen();
-      textCounter = 0;
+      if (textCounter == 15) {
+        sprintf(textBuffer, "Press button");
+        SH1106_Clear();
+        SH1106_GotoXY(0, 0);
+        SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
+        sprintf(textBuffer, "to cycle controls");
+        SH1106_GotoXY(0, 11);
+        SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
+        SH1106_UpdateScreen();
+        textCounter = 0;
+      }
+    } else {
+      if (textCounter == 1) {
+        SH1106_GotoXY(0, 0);
+        sprintf(textBuffer, "Congrats!");
+        SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+        SH1106_UpdateScreen();
+      }
+      if (textCounter == 5) {
+        sprintf(textBuffer, "You have been");
+        SH1106_GotoXY(16, 19);
+        SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
+        SH1106_UpdateScreen();
+      }
+
+      if (textCounter == 10) {
+        sprintf(textBuffer, "Blessed by Teto");
+        SH1106_GotoXY(6, 31);
+        SH1106_Puts(textBuffer, &Font_7x10, SH1106_COLOR_WHITE);
+        SH1106_UpdateScreen();
+      }
+
+      if (textCounter == 15) {
+        SH1106_Clear();
+        SH1106_DrawBitmap(0, 0, teto_bitmap, 128, 64, SH1106_COLOR_WHITE);
+        SH1106_UpdateScreen();
+
+        textCounter = 0;
+      }
     }
 
     /* config button */
@@ -403,7 +508,7 @@ int main(void) {
     vibratoCurr = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_14);
     if (vibratoCurr == 0 && vibratoPrev == 1) {
       if ((HAL_GetTick() - lastVibratoChangeTime) > 50) {
-        vibratoCounter = (vibratoCounter + 1) % 6;
+        vibratoCounter = (vibratoCounter + 1) % 8;
         lastVibratoChangeTime = HAL_GetTick();
       }
     }
@@ -497,6 +602,46 @@ int main(void) {
       SH1106_UpdateScreen();
     }
 
+    /* 6th tap: set voices (Unison, not polyphony unfortunately... ig on V2) */
+
+    if (vibratoCounter == 6) {
+      sprintf(textBuffer, "UNISON: ");
+      SH1106_Clear();
+      SH1106_GotoXY(0, 0);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      prev = curr;
+      curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
+      int16_t delta = curr - prev;
+      shiftNo += delta;
+      if (shiftNo <= 3) {
+        voiceCount = 1 << shiftNo;
+      } else {
+        shiftNo = 3;
+        voiceCount = 1 << shiftNo;
+      }
+      sprintf(textBuffer, " %d", voiceCount);
+      SH1106_GotoXY(0, 19);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      SH1106_UpdateScreen();
+    }
+
+    /* 7th tap: set Detune */
+
+    if (vibratoCounter == 7) {
+      sprintf(textBuffer, "DETUNE: ");
+      SH1106_Clear();
+      SH1106_GotoXY(0, 0);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      prev = curr;
+      curr = (int16_t)__HAL_TIM_GET_COUNTER(&htim1);
+      int16_t delta = curr - prev;
+      detune += delta << 1;
+      sprintf(textBuffer, " %d%%", detune);
+      SH1106_GotoXY(0, 19);
+      SH1106_Puts(textBuffer, &Font_11x18, SH1106_COLOR_WHITE);
+      SH1106_UpdateScreen();
+    }
+
     /* matrix scan + buffer filling */
 
     if (vibratoCounter == 0) {
@@ -505,7 +650,7 @@ int main(void) {
         for (uint8_t i = 0; i < 8; i++) {
           GPIOA->BSRR = (0x00FF << 16) | 1 << i;
           /* Give time, if you skip this loop you will get ghost notes */
-          for (uint16_t d = 0; d < 1680; d++) {
+          for (uint16_t d = 0; d < 50; d++) {
             __NOP();
           }
 
@@ -518,7 +663,10 @@ int main(void) {
                 lastKeyTime[i][j] = HAL_GetTick();
 
                 if (pressed[i][j]) {
-                  mainOssy.step = phaseTable[i][j];
+                  for (uint8_t purupururin = 0; purupururin < voiceCount;
+                       purupururin++) {
+                    mainOssy[purupururin].step = phaseTable[i][j];
+                  }
                   tapFlag = 1;
                   adsr.state = 0;
                 } else {
@@ -573,6 +721,7 @@ int main(void) {
         break;
       }
     }
+
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -595,15 +744,17 @@ void SystemClock_Config(void) {
   /** Initializes the RCC Oscillators according to the specified parameters
    * in the RCC_OscInitTypeDef structure.
    */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.OscillatorType =
+      RCC_OSCILLATORTYPE_HSI | RCC_OSCILLATORTYPE_HSI48;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
   RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.HSI48State = RCC_HSI48_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
   RCC_OscInitStruct.PLL.PLLM = RCC_PLLM_DIV1;
   RCC_OscInitStruct.PLL.PLLN = 21;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
-  RCC_OscInitStruct.PLL.PLLQ = RCC_PLLQ_DIV2;
+  RCC_OscInitStruct.PLL.PLLQ = RCC_PLLQ_DIV4;
   RCC_OscInitStruct.PLL.PLLR = RCC_PLLR_DIV2;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
     Error_Handler();
@@ -770,6 +921,30 @@ static void MX_I2S2_Init(void) {
   /* USER CODE BEGIN I2S2_Init 2 */
 
   /* USER CODE END I2S2_Init 2 */
+}
+
+/**
+ * @brief RNG Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_RNG_Init(void) {
+
+  /* USER CODE BEGIN RNG_Init 0 */
+
+  /* USER CODE END RNG_Init 0 */
+
+  /* USER CODE BEGIN RNG_Init 1 */
+
+  /* USER CODE END RNG_Init 1 */
+  hrng.Instance = RNG;
+  hrng.Init.ClockErrorDetection = RNG_CED_ENABLE;
+  if (HAL_RNG_Init(&hrng) != HAL_OK) {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN RNG_Init 2 */
+
+  /* USER CODE END RNG_Init 2 */
 }
 
 /**
@@ -1047,19 +1222,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
 }
 
 void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
-  uint32_t start = DWT->CYCCNT;
-  fillFirstHalf();
-  uint32_t cycles = DWT->CYCCNT - start;
-  if (cycles > maxCyclesFirstHalf)
-    maxCyclesFirstHalf = cycles;
+  unisonFill(voiceCount, detune, FIRST_HALF, shiftNo);
 }
 
 void HAL_I2S_TxCpltCallback(I2S_HandleTypeDef *hi2s) {
-  uint32_t start = DWT->CYCCNT;
-  fillSecondHalf();
-  uint32_t cycles = DWT->CYCCNT - start;
-  if (cycles > maxCyclesSecondHalf)
-    maxCyclesSecondHalf = cycles;
+
+  unisonFill(voiceCount, detune, SECOND_HALF, shiftNo);
 }
 /* USER CODE END 4 */
 
