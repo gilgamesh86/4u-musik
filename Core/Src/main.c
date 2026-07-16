@@ -65,7 +65,8 @@ typedef volatile uint8_t flag;
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
-
+#define INV100_SHIFT 20
+#define INV100 ((1 << INV100_SHIFT) / 100) // precomputed at compile time
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
@@ -103,10 +104,13 @@ flag gachaFlag = 0;
 
 volatile dds mainOssy[8] = {0}; /* max 8 oscillators */
 volatile dds vibrato = {0};     /* only one vibrato for each unison voice */
+static uint32_t maxCycles = 0;
+volatile uint16_t position = 0;
 
 /* Buffers */
 volatile int16_t bigassBuffer[512] = {0};
-volatile int32_t unisonBuffer[256][8] = {0};
+volatile int32_t unisonBuffer[128 * 8] = {0};
+volatile int32_t unisonBufferOUT[128 * 8] = {0};
 /* Kasane Teto voice sample (5% drop rate) */
 
 const int16_t aaaaSample[326] = {
@@ -189,8 +193,7 @@ static void MX_TIM1_Init(void);
 static void MX_RNG_Init(void);
 /* USER CODE BEGIN PFP */
 
-void unisonFill(int8_t unisonCount, int8_t detune, half position,
-                uint8_t shift) {
+void unisonFill(int8_t unisonCount, int8_t detune) {
   uint32_t t0 = DWT->CYCCNT;
   static int32_t phaseAcc2Buf[128];
   static int32_t vibratoBuf[128];
@@ -201,7 +204,36 @@ void unisonFill(int8_t unisonCount, int8_t detune, half position,
   HAL_CORDIC_Calculate(&hcordic, phaseAcc2Buf, vibratoBuf, 128, HAL_MAX_DELAY);
 
   for (int8_t i = 0; i < unisonCount; i++) {
+    for (int j = 0; j < 128; j++) {
+      unisonBuffer[j + (128 * i)] = mainOssy[i].accumulator;
+      if (i < unisonCount / 2) {
+        mainOssy[i].accumulator +=
+            mainOssy[i].step +
+            ((int32_t)((int64_t)vibratoBuf[j] * mainOssy[i].step >> 31) / 100) +
+            ((int32_t)((int64_t)(i - (unisonCount / 2)) * detune *
+                       mainOssy[i].step / 100));
+        ;
+      } else {
+        mainOssy[i].accumulator +=
+            mainOssy[i].step +
+            ((int32_t)((int64_t)vibratoBuf[j] * mainOssy[i].step >> 31) / 100) +
+            ((int32_t)((int64_t)(i + 1 - (unisonCount / 2)) * detune *
+                       mainOssy[i].step / 100));
+      }
+    }
+  }
+  HAL_CORDIC_Calculate_DMA(&hcordic, unisonBuffer, unisonBufferOUT,
+                           128 * unisonCount, CORDIC_DMA_DIR_IN_OUT);
+  uint32_t t1 = DWT->CYCCNT;
+  uint32_t elapsed = t1 - t0;
+  if (elapsed > maxCycles)
+    maxCycles = elapsed;
+}
 
+/* fill first/second half walked so that fill unison could run, top 10 respect
+ * moments */
+
+/*
     static int32_t smallassBufferIN[128] = {0};
     static int32_t smallassBufferOUT[128] = {0};
     for (uint8_t j = 0; j < 128; j++) {
@@ -210,12 +242,16 @@ void unisonFill(int8_t unisonCount, int8_t detune, half position,
         mainOssy[i].accumulator +=
             mainOssy[i].step +
             ((int32_t)((int64_t)vibratoBuf[j] * mainOssy[i].step >> 31) / 100) +
-            ((i - (unisonCount / 2)) * detune * mainOssy[i].step / 100);
+            ((int32_t)((int64_t)(i - (unisonCount / 2)) * detune *
+                       mainOssy[i].step / 100));
+        ;
       } else {
         mainOssy[i].accumulator +=
             mainOssy[i].step +
             ((int32_t)((int64_t)vibratoBuf[j] * mainOssy[i].step >> 31) / 100) +
-            ((i + 1 - (unisonCount / 2)) * detune * mainOssy[i].step / 100);
+            ((int32_t)((int64_t)(i - (unisonCount / 2)) * detune *
+                       mainOssy[i].step / 100));
+        ;
       }
     }
     HAL_CORDIC_Calculate(&hcordic, smallassBufferIN, smallassBufferOUT, 128,
@@ -233,16 +269,7 @@ void unisonFill(int8_t unisonCount, int8_t detune, half position,
     int16_t sample = (int16_t)(mix * adsr.value);
     bigassBuffer[(2 * i) + position] = sample;
     bigassBuffer[(2 * i) + 1 + position] = sample;
-  }
-  uint32_t t1 = DWT->CYCCNT;
-  static uint32_t maxCycles = 0;
-  uint32_t elapsed = t1 - t0;
-  if (elapsed > maxCycles)
-    maxCycles = elapsed;
-}
-
-/* fill first/second half walked so that fill unison could run, top 10 respect
- * moments */
+ * */
 
 /*
 
@@ -672,6 +699,7 @@ int main(void) {
                 } else {
                   tapFlag = 0;
                   adsr.state = 3;
+                  memset(bigassBuffer, 0, sizeof(bigassBuffer));
                 }
               }
             }
@@ -1222,12 +1250,29 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
 }
 
 void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
-  unisonFill(voiceCount, detune, FIRST_HALF, shiftNo);
+
+  position = 0;
+  unisonFill(voiceCount, detune);
 }
 
 void HAL_I2S_TxCpltCallback(I2S_HandleTypeDef *hi2s) {
 
-  unisonFill(voiceCount, detune, SECOND_HALF, shiftNo);
+  position = 256;
+  unisonFill(voiceCount, detune);
+}
+
+void HAL_CORDIC_CalculateCpltCallback(CORDIC_HandleTypeDef *hcordic) {
+  for (uint8_t i = 0; i < 128; i++) {
+    int32_t mix = 0; // fresh accumulator, zeroed every sample
+    for (int8_t j = 0; j < voiceCount; j++) {
+      mix += (unisonBufferOUT[i + (128 * j)] >> 18) >>
+             shiftNo; // sum voices — exactly what you want
+    }
+    int16_t sample = (int16_t)(mix * adsr.value);
+    bigassBuffer[(2 * i) + position] =
+        sample; // overwrite, no carryover from last call
+    bigassBuffer[(2 * i) + 1 + position] = sample;
+  }
 }
 /* USER CODE END 4 */
 
